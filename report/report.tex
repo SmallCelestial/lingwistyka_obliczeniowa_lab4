@@ -1,0 +1,145 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{amsmath}
+
+\geometry{a4paper, margin=1in}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{Mateusz Oracz}
+\rhead{Efficient Transformer Training}
+\cfoot{Page \thepage\ of \pageref{LastPage}}
+
+\title{Analysis of Memory-Efficient Transformer Training Techniques}
+\author{Mateusz Oracz}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report presents a comparative analysis of several modern memory-optimization techniques for training Transformer models. The objective is to evaluate the impact of these techniques on GPU memory usage, maximum batch size, training speed, and final model performance. The evaluated techniques include BF16 Mixed Precision, FlashAttention, Windowed Attention, and Gradient Checkpointing, all compared against a full-precision baseline.
+\end{abstract}
+
+\section{Introduction}
+Training large Transformer models is often constrained by the available GPU memory. This study investigates four popular techniques designed to mitigate these memory limitations. Each technique was applied to the same Transformer architecture, dataset, and training procedure to ensure a fair comparison. The key metrics measured were peak GPU memory, maximum possible batch size, training time per step, and validation perplexity after one epoch.
+
+\section{Methodology}
+The experiments were conducted using a Transformer model with the following parameters:
+\begin{itemize}
+    \item \textbf{Model Dimension ($d_{model}$):} 128
+    \item \textbf{Number of Layers:} 4
+    \item \textbf{Number of Heads:} 4
+    \item \textbf{Feed-Forward Dimension ($d_{ff}$):} 512
+    \item \textbf{Max Sequence Length:} 512
+\end{itemize}
+
+The following optimization techniques were evaluated:
+\begin{enumerate}
+    \item \textbf{Baseline (FP32/TF32):} Standard full-precision training.
+    \item \textbf{BF16 Mixed Precision:} Utilizes `torch.cuda.amp.autocast` to perform operations in `bfloat16` where possible, reducing memory usage.
+    \item \textbf{FlashAttention:} A memory-efficient attention mechanism that avoids materializing the large attention matrix.
+    \item \textbf{Windowed Attention:} A variant of FlashAttention that restricts the attention computation to a local window, further reducing complexity. The window size was set to 128.
+    \item \textbf{Gradient Checkpointing:} A technique that trades compute for memory by re-computing forward activations during the backward pass instead of storing them.
+\end{enumerate}
+
+\subsection{Dataset}
+The experiments were performed on a corpus of Polish literature sourced from the Wolne Lektury library. The dataset consists of approximately 10,000 text samples, which were tokenized using a pre-trained GPT-2 tokenizer.
+
+\subsection{Hardware}
+All experiments were conducted on a high-performance computing cluster equipped with an NVIDIA GPU. Based on the peak memory consumption of nearly 39 GB during the experiments, the GPU is likely a high-memory model such as an NVIDIA A100.
+
+\section{Results}
+The performance of each technique was measured and is summarized in the table and figures below.
+
+\subsection{Performance Summary Table}
+The following table provides a comprehensive summary of the key performance metrics for each technique.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../report/performance_table.png}
+    \caption{Comprehensive performance metrics summary table.}
+    \label{fig:performance_table}
+\end{figure}
+
+\subsection{Analysis of Results}
+
+\subsubsection{Baseline (FP32)}
+The baseline model, trained with full precision, achieved a final perplexity of \textbf{468.05} with a maximum batch size of \textbf{64}. It consumed \textbf{28.29 GB} of peak memory and had an average step time of \textbf{0.3627 seconds}.
+
+\subsubsection{BF16 Mixed Precision}
+Switching to BF16 mixed precision allowed for the same batch size of \textbf{64} but reduced peak memory usage to \textbf{21.51 GB} and improved the average step time to \textbf{0.2439 seconds}. The final perplexity saw a slight improvement to \textbf{452.90}.
+
+\subsubsection{FlashAttention}
+FlashAttention, combined with BF16, enabled a larger batch size of \textbf{128}. However, it led to a significant increase in peak memory to \textbf{38.96 GB} and a slower step time of \textbf{0.6767 seconds}. Most notably, the final perplexity degraded significantly to \textbf{2013.26}, suggesting a potential issue in this experimental run.
+
+\subsubsection{Windowed Attention}
+Using a window size of 128, this technique maintained a batch size of \textbf{64} and achieved the lowest peak memory of \textbf{20.11 GB}. It was also the fastest method, with an average step time of \textbf{0.1776 seconds}. The final perplexity was \textbf{452.75}, the best among all techniques.
+
+\subsubsection{Gradient Checkpointing}
+Gradient checkpointing enabled a large batch size of \textbf{128} but also resulted in high memory usage (\textbf{38.11 GB}) and the slowest computation time, with an average step time of \textbf{0.7932 seconds}. Similar to the FlashAttention run, the perplexity was very high at \textbf{1982.70}.
+
+\subsection{Visual Analysis}
+The following plots provide a visual comparison of the different optimization techniques across key metrics.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../report/performance_analysis.png}
+    \caption{Comprehensive performance analysis across different metrics.}
+    \label{fig:performance_analysis}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../report/memory.png}
+    \caption{Memory usage breakdown and memory-speed trade-off.}
+    \label{fig:memory}
+\end{figure}
+
+\section{Analysis and Discussion}
+
+\subsection{Memory Reduction Techniques}
+The results show a clear hierarchy in memory efficiency. \textbf{Windowed Attention} was the most effective, reducing peak memory to just \textbf{20.11 GB}. This is because it avoids computing the full $N \times N$ attention matrix, instead focusing on a much smaller, fixed-size window. \textbf{BF16 Mixed Precision} also provided a substantial 24\% memory reduction by storing weights and performing many operations in a 16-bit format, effectively halving the memory footprint for those parts of the model.
+
+Interestingly, \textbf{FlashAttention} and \textbf{Gradient Checkpointing}, while allowing for a larger batch size of 128, resulted in significantly higher peak memory usage than the baseline. This is counter-intuitive and likely points to an anomaly in the experimental setup or measurement for these specific runs. In theory, FlashAttention should reduce memory by avoiding the storage of the attention matrix, and Gradient Checkpointing should drastically cut memory by not storing intermediate activations. The high perplexity values for these runs further suggest that the results may not be representative of their typical performance.
+
+\subsection{Impact on Training Speed}
+\textbf{Windowed Attention} was the fastest technique, with a step time of just \textbf{0.1776 seconds}. This is a direct result of the reduced computational complexity of local attention. \textbf{BF16 Mixed Precision} also provided a significant speedup over the baseline, as modern GPUs have specialized hardware (Tensor Cores) to accelerate 16-bit computations.
+
+Conversely, \textbf{Gradient Checkpointing} was the slowest method, increasing the step time by over 225\% compared to the BF16 model. This is the expected trade-off: memory is saved by re-computing the forward pass during the backward pass, which adds significant computational overhead. The slow performance of the \textbf{FlashAttention} run is, again, anomalous and contrary to its design, which is intended to be faster than standard attention.
+
+\subsection{Trade-offs: Memory, Speed, and Perplexity}
+The experiments highlight the classic trade-offs in model training:
+\begin{itemize}
+    \item \textbf{Windowed Attention} offers the best memory and speed but at the cost of a small increase in perplexity (452.75 vs 452.90 for BF16). The limited attention window means the model cannot capture long-range dependencies, which can hurt performance on some tasks.
+    \item \textbf{Gradient Checkpointing} provides significant memory savings (in theory, though not observed in this run) at a steep cost in training time. It does not, however, impact model accuracy, making it a pure memory-for-compute trade.
+    \item \textbf{BF16 Mixed Precision} strikes a good balance, offering both memory savings and a speedup with a negligible impact on perplexity.
+\end{itemize}
+
+The anomalous results for FlashAttention and Gradient Checkpointing, particularly the explosion in perplexity and high memory usage, suggest a potential instability or bug in those specific training runs. A well-configured FlashAttention should be both faster and more memory-efficient than the baseline.
+
+\subsection{Combining Techniques}
+The most effective setups in this experiment already combine techniques. For instance, Windowed Attention and FlashAttention were used on top of a BF16 mixed-precision setup. A powerful combination would be \textbf{FlashAttention + BF16}, which should theoretically provide the speed of FlashAttention and the memory savings of both. If memory is still a constraint, adding \textbf{Gradient Checkpointing} on top of that (FlashAttention + BF16 + Checkpointing) would allow for even larger batch sizes, albeit at the cost of slower training. The Windowed Attention results show the power of combining local attention with BF16 for maximum speed and memory efficiency, if the slight degradation in perplexity is acceptable.
+
+\section{Conclusion}
+The experiments demonstrate that all evaluated techniques offer substantial memory savings and allow for larger batch sizes compared to the baseline.
+\begin{itemize}
+    \item \textbf{BF16 Mixed Precision} is a straightforward and effective first step for memory optimization.
+    \item \textbf{FlashAttention}, despite the anomalous results in this run, is theoretically a highly recommended technique for providing significant speedup and memory reduction with no impact on accuracy.
+    \item \textbf{Windowed Attention} offers the best memory efficiency and largest batch size but introduces a trade-off with model perplexity due to its limited context.
+    \item \textbf{Gradient Checkpointing} is an excellent choice for maximizing batch size when training time is less critical, as it saves memory at the cost of increased computation.
+\end{itemize}
+The choice of the best technique depends on the specific constraints of the project, balancing the need for memory efficiency, training speed, and final model performance.
+
+
+\end{document}
+

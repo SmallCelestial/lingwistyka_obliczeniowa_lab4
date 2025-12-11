@@ -1,7 +1,8 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
+from flash_attn import flash_attn_func
 
 
 class PositionalEncoding(nn.Module):
@@ -26,14 +27,16 @@ class PositionalEncoding(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    """Multi-head self-attention mechanism"""
+    """Multi-head self-attention mechanism with optional Flash Attention and windowed attention"""
 
-    def __init__(self, d_model, n_heads, dropout=0.2):
+    def __init__(self, d_model, n_heads, dropout=0.2, use_flash_attn=False, window_size=None):
         super().__init__()
         assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_k = d_model // n_heads
+        self.use_flash_attn = use_flash_attn
+        self.window_size = window_size  # None for full attention, tuple (left, right) for windowed
 
         self.w_q = nn.Linear(d_model, d_model)
         self.w_k = nn.Linear(d_model, d_model)
@@ -41,6 +44,7 @@ class MultiHeadAttention(nn.Module):
         self.w_o = nn.Linear(d_model, d_model)
 
         self.dropout = nn.Dropout(dropout)
+        self.dropout_p = dropout
 
     def scaled_dot_product_attention(self, Q, K, V, mask=None):
         scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.d_k)
@@ -53,16 +57,48 @@ class MultiHeadAttention(nn.Module):
 
     def forward(self, x, mask=None):
         batch_size, seq_len, d_model = x.size()
-        Q = self.w_q(x).view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
-        K = self.w_k(x).view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
-        V = self.w_v(x).view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
 
-        if mask is not None:
-            # mask shape: [batch_size, 1, seq_len, seq_len] -> broadcast to heads
-            mask = mask.expand(batch_size, self.n_heads, seq_len, seq_len)
+        # Project to Q, K, V and reshape to [batch, seq_len, n_heads, d_k]
+        Q = self.w_q(x).view(batch_size, seq_len, self.n_heads, self.d_k)
+        K = self.w_k(x).view(batch_size, seq_len, self.n_heads, self.d_k)
+        V = self.w_v(x).view(batch_size, seq_len, self.n_heads, self.d_k)
 
-        attn_output = self.scaled_dot_product_attention(Q, K, V, mask)
-        attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
+        if self.use_flash_attn and self.training:
+            # Flash Attention expects [batch, seq_len, n_heads, d_k]
+            if self.window_size is not None:
+                # Windowed (local) attention
+                # window_size should be a tuple (left_window, right_window)
+                # For causal windowed attention: (window_size, 0)
+                # For symmetric windowed: (window_size, window_size)
+                if isinstance(self.window_size, int):
+                    # If single int, use it for left window with causal (right=0)
+                    window_size = (self.window_size, 0)
+                else:
+                    window_size = self.window_size
+
+                attn_output = flash_attn_func(
+                    Q, K, V,
+                    dropout_p=self.dropout_p,
+                    causal=True,
+                    window_size=window_size
+                )
+            else:
+                # Full causal attention
+                attn_output = flash_attn_func(Q, K, V, dropout_p=self.dropout_p, causal=True)
+        else:
+            # Fallback to standard attention - transpose to [batch, n_heads, seq_len, d_k]
+            Q = Q.transpose(1, 2)
+            K = K.transpose(1, 2)
+            V = V.transpose(1, 2)
+
+            if mask is not None:
+                # mask shape: [batch_size, 1, seq_len, seq_len] -> broadcast to heads
+                mask = mask.expand(batch_size, self.n_heads, seq_len, seq_len)
+
+            attn_output = self.scaled_dot_product_attention(Q, K, V, mask)
+            attn_output = attn_output.transpose(1, 2)
+
+        attn_output = attn_output.contiguous().view(batch_size, seq_len, d_model)
         output = self.w_o(attn_output)
         return output
 
@@ -79,9 +115,9 @@ class FeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, n_heads, d_ff, dropout=0.2):
+    def __init__(self, d_model, n_heads, d_ff, dropout=0.2, use_flash_attn=False, window_size=None):
         super().__init__()
-        self.attention = MultiHeadAttention(d_model, n_heads, dropout)
+        self.attention = MultiHeadAttention(d_model, n_heads, dropout, use_flash_attn, window_size)
         self.feed_forward = FeedForward(d_model, d_ff, dropout)
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
@@ -96,7 +132,7 @@ class TransformerBlock(nn.Module):
 
 
 class TransformerLM(nn.Module):
-    def __init__(self, vocab_size, d_model=128, n_layers=4, n_heads=4, d_ff=512, max_seq_len=512, dropout=0.2):
+    def __init__(self, vocab_size, d_model=128, n_layers=4, n_heads=4, d_ff=512, max_seq_len=512, dropout=0.2, use_flash_attn=False, window_size=None):
         super().__init__()
         self.d_model = d_model
         self.vocab_size = vocab_size
@@ -104,7 +140,7 @@ class TransformerLM(nn.Module):
         self.token_embedding = nn.Embedding(vocab_size, d_model)
         self.pos_encoding = PositionalEncoding(d_model, max_seq_len, dropout)
         self.transformer_blocks = nn.ModuleList([
-            TransformerBlock(d_model, n_heads, d_ff, dropout) for _ in range(n_layers)
+            TransformerBlock(d_model, n_heads, d_ff, dropout, use_flash_attn, window_size) for _ in range(n_layers)
         ])
         self.layer_norm = nn.LayerNorm(d_model)
         self.output_projection = nn.Linear(d_model, vocab_size)
